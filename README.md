@@ -2,7 +2,7 @@
 
 # UploadExposure
 
-**Audits what happens after a file is uploaded: where it is stored, who can fetch it, and how it is served.**
+**Uploads its own harmless marker file, finds where it is stored, then audits the stored file: who can read it, whether its name can be guessed, how it is served and whether its signed URL really expires.**
 
 [![build](https://github.com/BegdeBekir/UploadExposure/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/UploadExposure/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/BegdeBekir/UploadExposure?label=release&color=orange)](https://github.com/BegdeBekir/UploadExposure/releases/latest)
@@ -16,48 +16,53 @@
 
 ---
 
-UploadExposure audits the part of file upload security that starts **after** the server has accepted the file.
-From one multipart upload request it uploads a **harmless test file** as the owner, finds where the file is stored
-and then checks who can fetch it, whether its location can be guessed, how it is served, whether image metadata
-survives, and whether signed download URLs really enforce their signature and expiry. Every verdict is backed by the
-owner's own fetch of the same file as the control, and by a unique content marker, so a login page or a soft 404
-that answers 200 is never reported as access.
+UploadExposure (shown in Burp as *UploadExposure – Stored Upload Exposure Auditor*) audits the part of file
+upload security that starts **after** the server has accepted the file. From one multipart upload request it uploads
+its **own harmless marker file** as the owner, **finds where the file is stored**, and then audits the **stored file**:
+who can fetch it (other users, no credentials), whether its storage name can be guessed and neighbouring files are
+reachable, how it is served (Content-Type, nosniff, disposition, origin), and whether signed download URLs really
+enforce their signature and expiry. Every verdict is backed by the owner's own fetch of the same file as the control,
+and by the unique content marker, so a login page or a soft 404 that answers 200 is never reported as access.
 
 ## Features
 
-- **Locates the stored file** from the upload response (`Location`, URL-like JSON values including nested objects, links carrying the file name) or a user-supplied URL pattern with `{filename}`, `{stem}` and `{id}` placeholders. A candidate is accepted only when the owner's fetch actually serves the test file.
-- **Access control**: fetches the file as each configured identity (header overrides, `[name]` blocks, regex rewrite rules — the same format as WriteProof) and with no credentials → **ACCESSIBLE** / **DENIED**, decided by the unique content marker.
-- **Predictable location**: uploads a second file and compares the two locations → **SEQUENTIAL**, **FILENAME DERIVED**, **RANDOM**. For sequential ids it probes the neighbouring ids (±N) and reports only how many answered — other users' content is never stored, only status and length.
-- **Serving headers**: Content-Type versus the uploaded type (active types such as text/html or SVG), `X-Content-Type-Options: nosniff`, `Content-Disposition`, CSP sandbox, and whether the file is served from the application's own origin or a separate sandbox domain.
-- **Metadata retention**: uploads a 1×1 JPEG whose EXIF Artist tag carries a marker and checks whether the tag is still served.
-- **Signed URLs**: re-fetches the file with the signature parameters removed, and again just after the URL's declared expiry (`expires`/`exp`, S3/GCS `X-Amz-Date`+`X-Amz-Expires`, Azure `se`).
-- **Safe by default**: runs only from an explicit context-menu action, uploads only text / PNG / JPEG test files (never executable content), optional cleanup request for its own test files, in-scope filter, request delay. Results table with full evidence, HTML / Markdown report export, results saved in the project, Burp issues for findings.
+- **Locates the stored file** from the upload response (`Location`, URL-like JSON values including nested objects, links carrying the file name) or a user-supplied URL pattern with `{filename}`, `{stem}` and `{id}` placeholders. A candidate is accepted only when the owner's fetch actually serves the marker file.
+- **Who can read the stored file**: fetches it as each configured identity (header overrides, `[name]` blocks, regex rewrite rules — the same format as WriteProof) and with no credentials → **ACCESSIBLE** / **DENIED**, decided by the unique content marker.
+- **Guessable storage names**: uploads a second marker file and compares the two locations → **SEQUENTIAL**, **FILENAME DERIVED**, **RANDOM**. For sequential ids it probes the neighbouring ids (±N) and reports only how many answered — other users' content is never stored, only status and length.
+- **How the stored file is served**: Content-Type versus the uploaded type (active types such as text/html or SVG), `X-Content-Type-Options: nosniff`, `Content-Disposition`, CSP sandbox, and whether the file is served from the application's own origin or a separate sandbox domain.
+- **Signed URLs**: re-fetches the stored file with the signature parameters removed, and again just after the URL's declared expiry (`expires`/`exp`, S3/GCS `X-Amz-Date`+`X-Amz-Expires`, Azure `se`). A passive scan check (no requests) also flags signed file URLs in captured responses that stay valid longer than a configurable limit.
+- **Uploader metadata on an exposed file**: one extra JPEG with a marked EXIF tag; reported only when the stored copy still carries the tag **and** someone other than the owner can fetch it (or uploads are public, or it is served by a shareable signed URL). Reading metadata of arbitrary files is left to metadata extensions.
+- **Safe by default**: runs only from an explicit context-menu action, uploads only text / PNG / JPEG marker files (never executable content), optional cleanup request for its own test files, in-scope filter, request delay. Malformed settings are shown in red next to the field and reported in the results instead of being skipped silently; failed requests and errors are counted in the tab. Results table with full evidence, HTML / Markdown report export, results saved in the project, Burp issues for findings.
 
 ## Compared with similar extensions
 
-Upload Scanner and file-upload fuzzers concentrate on getting a dangerous file **accepted** (extension, Content-Type and magic-byte bypasses, polyglots, server-side execution). Autorize, Auth Analyzer and AuthMatrix replay requests they see in Proxy with another session and compare the responses. None of them audits the stored file itself. UploadExposure does only that:
+Upload Scanner and the file-upload fuzzers concentrate on getting a dangerous file **accepted** (extension, Content-Type and magic-byte bypasses, polyglots, server-side execution). File Upload Traverser tests path traversal in the uploaded file name. ExifTool Scanner reads metadata of files that pass through Burp. Cloud Storage Tester checks bucket-level misconfiguration (listing, public write). Autorize, Auth Analyzer and AuthMatrix replay requests they see in Proxy with another session and compare the responses. None of them follows a single upload to where it is stored and audits that stored file. UploadExposure does only that:
 
-- It **uploads its own harmless test file, finds where it is stored** and confirms the location with the owner's fetch, so the file URLs no one browsed to are still tested.
-- It decides access from a **unique content marker**, not from status codes or response similarity.
-- It checks **storage naming** (two uploads compared, neighbouring ids probed without keeping other users' data), **serving headers and origin**, **EXIF retention**, and **signed-URL signature and expiry enforcement** — none of which the rivals test.
-- It carries **no bypass payloads**: content-type / extension fuzzing is left to Upload Scanner.
+- It **uploads its own harmless marker file, finds where it is stored** and confirms the location with the owner's fetch, so file URLs that no one browsed to are still tested.
+- It decides who can read the stored file from a **unique content marker**, not from status codes or response similarity.
+- It checks **storage naming** (two uploads compared, neighbouring ids probed without keeping other users' data), **serving headers and origin** of the stored file, and **signed-URL signature and expiry enforcement** for that file.
+- Metadata is checked only as an exposure question (is the uploader's EXIF still on a stored file others can fetch), not as a metadata dump.
+- It carries **no bypass payloads, no traversal payloads and no bucket tests**: those are left to the extensions above.
 
 ## How it works
 
-1. Right-click a multipart upload → **UploadExposure: audit this upload**. The original file part is replaced by a test file of the closest type (text, PNG or JPEG) and uploaded with the owner's own request.
+1. Right-click a multipart upload → **UploadExposure: audit this upload**. The original file part is replaced by a marker file of the closest type (text, PNG or JPEG) and uploaded with the owner's own request.
 2. The stored location is found and confirmed by the owner's fetch (the control).
-3. Each check runs and adds a row with its evidence:
+3. Each check runs on the stored file and adds a row with its evidence:
 
 | Check | Finding | Severity |
 |---|---|---|
 | Access control | **ACCESSIBLE** to another identity or without credentials | High |
-| Predictable location | **SEQUENTIAL** / **FILENAME DERIVED** and the files are accessible (or neighbouring ids answer) | Medium |
-| Serving headers | **UNSAFE HEADERS** — active Content-Type for a non-active upload, or no nosniff | Low |
-| Metadata (EXIF) | **EXIF RETAINED** | Low |
 | Signed URL signature | **SIGNATURE NOT ENFORCED** | High |
+| Predictable location | **SEQUENTIAL** / **FILENAME DERIVED** and the files are accessible (or neighbouring ids answer) | Medium |
 | Signed URL expiry | **EXPIRED URL STILL VALID** | Medium |
+| Serving headers | **UNSAFE HEADERS** — active Content-Type for a non-active upload, or no nosniff | Low |
+| Metadata (EXIF) | **EXIF RETAINED** on a stored image that others can fetch | Low |
+| Passive (no requests) | Signed file URL valid longer than the limit | Low |
 
 Signed URLs are capabilities: access by whoever holds the full URL is expected, so for them the access-control check is replaced by the signature and expiry checks.
+
+The audit is a manual action rather than an active scan check on purpose: it uploads new files to the target, needs the other users' identities you choose, chains several dependent steps and can wait for a signed URL to expire. Only the request-free part (long-lived signed URLs in captured responses) runs as a passive scan check.
 
 ## Installation
 
@@ -76,33 +81,35 @@ Signed URLs are capabilities: access by whoever holds the full URL is expected, 
 ## Usage
 
 1. Log in as the **owner** in your browser (proxied through Burp) and upload a file once, so the upload request is in Proxy history.
-2. In another session, obtain another user's `Cookie` / `Authorization` header. Open the **UploadExposure** tab, paste it into *Other users' identities* (start each block with `[name]` to test several) and **Save settings**.
+2. In another session, obtain another user's `Cookie` / `Authorization` header. Open the **UploadExposure** tab, paste it into *Other users' identities* (start each block with `[name]` to test several) and **Save settings**. Anything malformed is shown in red under the field.
 3. Right-click the upload request → **UploadExposure: audit this upload**.
-4. Read the rows: red = High, orange = Medium, yellow = Low. Open the evidence tabs to see the owner's control fetch next to each other fetch.
+4. Read the rows: red = High, orange = Medium, yellow = Low. Open the evidence tabs to see the owner's control fetch next to each other fetch. *SETTING SKIPPED* / *CLEANUP SKIPPED* rows tell you that a setting was malformed and which phase it affected.
 5. If the response does not reveal where the file went, set **File URL pattern** (for example `https://cdn.example.com/uploads/{filename}` or `/files/{id}`) and run it again. To test signed-URL expiry, set **Signed URL expiry wait** above 0. Tick **Delete my test files afterwards** to send the cleanup request for every test file.
 
 ## Settings
 
-- **Other users' identities** — header overrides that replace the owner's, one block per identity; a `[name]` line starts a new identity; a `regex => replacement` line rewrites the raw request.
-- **File URL pattern** — used when the upload response does not reveal the location; `{filename}`, `{stem}`, `{id}` placeholders.
-- **Headers removed for the no-credentials fetch** and **Also fetch with no credentials**.
+- **Other users' identities** — header overrides that replace the owner's, one block per identity; a `[name]` line starts a new identity; a `regex => replacement` line rewrites the raw request. An identity with no override, or with a rule that does not compile, is skipped (it would otherwise fetch as the owner) and reported.
+- **File URL pattern** — used when the upload response does not reveal the location; an absolute URL or a path starting with `/`, with at least one of the `{filename}`, `{stem}`, `{id}` placeholders.
+- **Headers removed for the no-credentials fetch** (comma-separated header names) and **Also fetch with no credentials**.
 - **Uploads should be private to the uploader** — untick for public uploads (avatars): access by others is then shown but not reported.
 - **Neighbouring ids to probe (±N)** — 0 disables neighbour probing.
 - **Signed URL expiry wait (s)** — maximum wait before re-fetching a signed URL; 0 skips the expiry test. When the URL declares an earlier expiry, the wait ends just after it.
-- **Check EXIF retention** (one extra JPEG upload), **Delete my test files afterwards** with the **Cleanup request** template (`DELETE {url}` by default), **Report findings as Burp issues**, **Only fetch in-scope URLs**, **Delay (ms)**.
+- **Check EXIF kept on exposed files** (one extra JPEG upload), **Delete my test files afterwards** with the **Cleanup request** template (`DELETE {url}` by default; a method other than GET/HEAD/OPTIONS and `{url}` or `{path}` are required), **Report findings as Burp issues**, **Only fetch in-scope URLs**, **Delay (ms)**.
+- **Passive scan: report signed file URLs valid longer than N hours** (default 168 h = 7 days).
 
-Scanner issues need Burp Suite Professional; everything else works in Community.
+Scanner issues and the passive scan check need Burp Suite Professional; everything else works in Community.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
 ## Reported issues
 
-- Uploaded file readable by other users (High) — another identity or an unauthenticated request received the owner's test file.
+- Uploaded file readable by other users (High) — another identity or an unauthenticated request received the owner's marker file.
 - Signed upload URL works without its signature (High).
 - Predictable upload location with accessible files (Medium) — sequential or file-name-derived storage names combined with access by others or reachable neighbouring ids.
 - Signed upload URL still valid after expiry (Medium).
 - Uploaded file served with unsafe headers (Low) — active Content-Type for a non-active upload, or missing nosniff.
-- Upload metadata (EXIF) not stripped (Low).
+- Upload metadata (EXIF) not stripped (Low) — only when the stored image is exposed to others.
+- Long-lived signed file URL (Low, passive) — a captured response hands out a signed file URL valid longer than the configured limit.
 
 Every issue includes a full description, remediation advice and highlighted request/response evidence.
 
@@ -171,18 +178,18 @@ build.sh / build.ps1                         one-command build without Maven
 | [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
 | [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
 | [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
-| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
-| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map what exists behind a 401/403 and find children where access control is missing |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Second-order sink mapper: where stored input resurfaces, for stored XSS and CSV injection |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
 | [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
-| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Mass assignment proven by read-back; data exposure judged against the app's client code |
 | [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
 | [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
 | [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
 | [ChunkHunter](https://github.com/BegdeBekir/ChunkHunter) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| **UploadExposure** (this one) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
+| **UploadExposure** (this one) | Audit the stored upload: who can read it, guessable names, serving headers, signed URLs |
 
 ## Legal disclaimer
 

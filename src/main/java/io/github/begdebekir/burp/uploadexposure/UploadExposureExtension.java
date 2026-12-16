@@ -6,8 +6,13 @@ import burp.api.montoya.core.ByteArray;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.scanner.AuditResult;
+import burp.api.montoya.scanner.ConsolidationAction;
+import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import burp.api.montoya.scanner.scancheck.PassiveScanCheck;
+import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import io.github.begdebekir.burp.common.Issues;
@@ -31,14 +36,26 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * UploadExposure — audits what happens to a file <b>after</b> it is uploaded.
  *
- * <p>From one multipart upload request it uploads a harmless test file as the owner, finds where the file is stored
- * and then checks who can fetch it (other identities, no credentials), whether its location is predictable and
- * whether neighbouring files are reachable, how it is served (Content-Type, nosniff, disposition, origin), whether
- * image metadata survives, and — for signed URLs — whether the signature and the expiry are enforced. Every verdict
- * is backed by the owner's own fetch of the same file as the control.</p>
+ * <p>From one multipart upload request it uploads its own harmless marker file as the owner, finds where the file is
+ * stored and then audits the <b>stored</b> file: who can fetch it (other identities, no credentials), whether its
+ * storage name is predictable and neighbouring files are reachable, how it is served (Content-Type, nosniff,
+ * disposition, origin), whether signed download URLs enforce their signature and expiry, and whether a file others
+ * can read still carries the uploader's EXIF metadata. Every verdict is backed by the owner's own fetch of the same
+ * file as the control.</p>
+ *
+ * <p><b>Why the audit is a manual tool and not an active scan check.</b> An audit uploads new files to the target
+ * (a state change that a scan of every multipart request in scope would repeat without the tester's consent), needs
+ * other users' identities that the tester chooses for this application, chains several dependent steps (two uploads,
+ * locating each file, fetches as every identity, neighbour probes, optional cleanup of its own files) and, for the
+ * signed-URL expiry test, waits up to the configured number of seconds. It therefore runs only from the context-menu
+ * action, and its confirmed findings are added to the site map with {@code siteMap().add} (failures are logged).
+ * The part that needs no request at all — signed file URLs in captured responses that stay valid for longer than the
+ * configured limit — is a {@link PassiveScanCheck} ({@link Passive}).</p>
  */
 public class UploadExposureExtension implements BurpExtension {
-    static final String NAME = "UploadExposure";
+    /** Shown in Burp's Extensions list and the BApp Store; the tab and log prefix keep the short name. */
+    static final String NAME = "UploadExposure \u2013 Stored Upload Exposure Auditor";
+    static final String TAB = "UploadExposure";
     static final String MENU = "UploadExposure: audit this upload";
 
     static final String ISSUE_ACCESS = "Uploaded file readable by other users (UploadExposure)";
@@ -47,13 +64,20 @@ public class UploadExposureExtension implements BurpExtension {
     static final String ISSUE_EXIF = "Upload metadata (EXIF) not stripped (UploadExposure)";
     static final String ISSUE_SIG = "Signed upload URL works without its signature (UploadExposure)";
     static final String ISSUE_EXPIRY = "Signed upload URL still valid after expiry (UploadExposure)";
+    static final String ISSUE_LONG_SIGNED = "Long-lived signed file URL (UploadExposure)";
+    static final Color ERROR_RED = new Color(0xC0, 0x30, 0x30);
 
     private MontoyaApi api;
     private ExecutorService pool;
-    private ResultsTable table;
+    /** Set on the EDT when the tab is built, read by worker threads: volatile and null-checked. */
+    private volatile ResultsTable table;
+    /** Latest settings snapshot, refreshed on the EDT whenever a field changes; read by the passive scan check. */
+    private volatile Settings current = Settings.DEFAULTS;
     private final AtomicInteger counter = new AtomicInteger();
     private final AtomicInteger audited = new AtomicInteger();
     private final AtomicInteger findings = new AtomicInteger();
+    private final AtomicInteger failedRequests = new AtomicInteger();
+    private final AtomicInteger errors = new AtomicInteger();
 
     private JTextArea identities;
     private JTextField unauthStrip;
@@ -68,7 +92,13 @@ public class UploadExposureExtension implements BurpExtension {
     private JSpinner neighbours;
     private JSpinner signedWait;
     private JSpinner delayMs;
+    private JCheckBox passiveSigned;
+    private JSpinner signedMaxHours;
     private JLabel stats;
+    private JLabel identitiesError;
+    private JLabel patternError;
+    private JLabel stripError;
+    private JLabel cleanupError;
 
     @Override
     public void initialize(MontoyaApi api) {
@@ -78,15 +108,17 @@ public class UploadExposureExtension implements BurpExtension {
         SwingUtilities.invokeLater(() -> {
             JComponent ui = buildUi();
             Ui.themed(api, ui);
-            api.userInterface().registerSuiteTab(NAME, ui);
+            api.userInterface().registerSuiteTab(TAB, ui);
         });
         api.userInterface().registerContextMenuItemsProvider(new Menu());
+        api.scanner().registerPassiveScanCheck(new Passive(), ScanCheckType.PER_REQUEST);
         api.extension().registerUnloadingHandler(() -> {
             if (pool != null) pool.shutdownNow();
-            if (table != null) table.saveNow();
+            ResultsTable t = table;
+            if (t != null) t.saveNow();
         });
         api.logging().logToOutput(NAME + " loaded — right-click a multipart file upload and choose \"" + MENU
-                + "\". Configure other users' identities in the " + NAME + " tab first.");
+                + "\". Configure other users' identities in the " + TAB + " tab first.");
     }
 
     // ------------------------------------------------------------------ UI
@@ -108,55 +140,110 @@ public class UploadExposureExtension implements BurpExtension {
         testUnauth = new JCheckBox("Also fetch with no credentials", Ui.prefBool(api, "ux.unauth", true));
         expectPrivate = new JCheckBox("Uploads should be private to the uploader", Ui.prefBool(api, "ux.private", true));
         expectPrivate.setToolTipText("Untick for public uploads (avatars, public attachments): access by others is then shown but not reported.");
-        checkMetadata = new JCheckBox("Check EXIF retention (extra JPEG upload)", Ui.prefBool(api, "ux.meta", true));
+        checkMetadata = new JCheckBox("Check EXIF kept on exposed files (extra JPEG upload)", Ui.prefBool(api, "ux.meta", true));
+        checkMetadata.setToolTipText("Uploads a JPEG with a marked EXIF tag. Reported only when the stored image still carries "
+                + "the tag AND someone other than the owner can fetch it (or uploads are public, or it is served by a signed URL).");
         cleanup = new JCheckBox("Delete my test files afterwards", Ui.prefBool(api, "ux.cleanup", false));
         reportIssues = new JCheckBox("Report findings as Burp issues", Ui.prefBool(api, "ux.issues", true));
         inScopeOnly = new JCheckBox("Only fetch in-scope URLs", Ui.prefBool(api, "ux.scope", true));
-        neighbours = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "ux.neighbours", "3"), 3), 0, 20, 1));
-        signedWait = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "ux.wait", "0"), 0), 0, 3600, 5));
+        neighbours = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "ux.neighbours", "3"), 3), 0, 20), 0, 20, 1));
+        signedWait = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "ux.wait", "0"), 0), 0, 3600), 0, 3600, 5));
         signedWait.setToolTipText("Maximum seconds to wait before re-fetching a signed URL to test its expiry (0 = skip). "
                 + "When the URL declares an earlier expiry, UploadExposure waits only until just after it.");
-        delayMs = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "ux.delay", "0"), 0), 0, 10000, 50));
-        stats = new JLabel("Uploads audited: 0 | Findings: 0");
+        delayMs = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "ux.delay", "0"), 0), 0, 10000), 0, 10000, 50));
+        passiveSigned = new JCheckBox("Passive scan: report signed file URLs valid longer than", Ui.prefBool(api, "ux.passiveSigned", true));
+        passiveSigned.setToolTipText("Passive scan check (no requests): signed download URLs in captured responses whose "
+                + "declared lifetime exceeds the limit (Burp Suite Professional).");
+        signedMaxHours = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "ux.signedMaxHours", "168"), 168), 1, 87600), 1, 87600, 24));
+        stats = Ui.plainLabel(statsText());
+        identitiesError = errorLabel();
+        patternError = errorLabel();
+        stripError = errorLabel();
+        cleanupError = errorLabel();
 
         JButton save = Ui.button("Save settings", e -> saveSettings());
+        Runnable refresh = this::refreshSettings;
+        javax.swing.event.DocumentListener dl = new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+        };
+        for (javax.swing.text.JTextComponent t : new javax.swing.text.JTextComponent[]{identities, unauthStrip, locationPattern, cleanupTemplate})
+            t.getDocument().addDocumentListener(dl);
+        for (JCheckBox b : new JCheckBox[]{testUnauth, expectPrivate, checkMetadata, cleanup, reportIssues, inScopeOnly, passiveSigned})
+            b.addItemListener(e -> refresh.run());
+        for (JSpinner sp : new JSpinner[]{neighbours, signedWait, delayMs, signedMaxHours}) sp.addChangeListener(e -> refresh.run());
 
-        JPanel left = Ui.stack(Ui.titled("Other users' identities (headers; [name] lines for several)", Ui.scroll(identities)));
+        JPanel left = Ui.stack(Ui.titled("Other users' identities (headers; [name] lines for several)", Ui.scroll(identities)),
+                identitiesError);
         JPanel right = Ui.stack(
                 Ui.field("File URL pattern (if not in the response): ", locationPattern),
+                patternError,
                 Ui.field("Headers removed for the no-credentials fetch: ", unauthStrip),
-                Ui.row(new JLabel("Neighbouring ids to probe (±N):"), neighbours,
+                stripError,
+                Ui.row(new JLabel("Neighbouring ids to probe (\u00b1N):"), neighbours,
                         new JLabel("Signed URL expiry wait (s):"), signedWait,
                         new JLabel("Delay (ms):"), delayMs),
                 Ui.row(testUnauth, expectPrivate, checkMetadata),
                 Ui.row(cleanup, new JLabel("Cleanup request:"), cleanupTemplate),
+                cleanupError,
+                Ui.row(passiveSigned, signedMaxHours, new JLabel("hours")),
                 Ui.row(reportIssues, inScopeOnly),
                 Ui.row(save, stats));
         JPanel config = new JPanel(new GridLayout(1, 2, 8, 0));
         config.add(left);
         config.add(right);
 
-        table = new ResultsTable(api,
+        ResultsTable t = new ResultsTable(api,
                 new String[]{"#", "Upload", "File URL", "Check", "Identity", "Status / length", "Verdict"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class, String.class, String.class});
-        table.persistIn("table");
-        table.setReportTitle("UploadExposure — stored file exposure audit");
-        table.setColumnWidths(45, 260, 300, 150, 110, 100, 420);
+        t.persistIn("table");
+        t.setReportTitle("UploadExposure \u2014 stored upload exposure audit");
+        t.setColumnWidths(45, 260, 300, 150, 110, 100, 420);
+        table = t;
 
         JPanel top = new JPanel(new BorderLayout());
-        top.add(Ui.header("UploadExposure — who can fetch an uploaded file, and how it is served",
-                "Uploads a harmless test file as the owner, locates it, then checks access by other identities, "
-                        + "predictable names and neighbouring ids, serving headers, EXIF retention and signed-URL enforcement. "
+        top.add(Ui.header("UploadExposure \u2014 who can fetch the file you just uploaded, and how it is served",
+                "Uploads its own harmless marker file as the owner, finds where it is stored, then audits the stored file: "
+                        + "access by other identities and without credentials, predictable storage names and neighbouring ids, "
+                        + "serving headers and origin, signed-URL signature and expiry, and EXIF kept on files others can read. "
                         + "Red = High, orange = Medium, yellow = Low."), BorderLayout.NORTH);
         top.add(config, BorderLayout.CENTER);
 
         JPanel root = new JPanel(new BorderLayout());
         root.add(top, BorderLayout.NORTH);
-        root.add(table, BorderLayout.CENTER);
+        root.add(t, BorderLayout.CENTER);
+        refreshSettings();
         return root;
     }
 
+    private static JLabel errorLabel() {
+        JLabel l = Ui.plainLabel(" ");
+        l.setForeground(ERROR_RED);
+        return l;
+    }
+
+    /** Re-reads the settings snapshot and the inline validation messages. Must be called on the EDT. */
+    private void refreshSettings() {
+        if (identities == null || cleanupError == null) return; // still building the tab
+        current = settings();
+        showProblems();
+    }
+
+    /** Shows every malformed setting in red next to its field. Must be called on the EDT. */
+    private void showProblems() {
+        List<String> ids = Identity.problems(identities.getText());
+        identitiesError.setText(ids.isEmpty() ? " " : "Skipped: " + String.join("; ", ids));
+        String p = Validation.pattern(locationPattern.getText());
+        patternError.setText(p == null ? " " : "File URL pattern " + p + " (it will be ignored)");
+        String h = Validation.headerList(unauthStrip.getText());
+        stripError.setText(h == null ? " " : "Headers list " + h);
+        String c = Validation.cleanupProblem(cleanupTemplate.getText());
+        cleanupError.setText(c == null ? " " : "Cleanup request " + c + (cleanup.isSelected() ? " (cleanup will be skipped)" : ""));
+    }
+
     private void saveSettings() {
+        refreshSettings();
         Ui.savePref(api, "ux.ids", identities.getText());
         Ui.savePref(api, "ux.strip", unauthStrip.getText());
         Ui.savePref(api, "ux.pattern", locationPattern.getText());
@@ -167,27 +254,61 @@ public class UploadExposureExtension implements BurpExtension {
         Ui.savePrefBool(api, "ux.cleanup", cleanup.isSelected());
         Ui.savePrefBool(api, "ux.issues", reportIssues.isSelected());
         Ui.savePrefBool(api, "ux.scope", inScopeOnly.isSelected());
+        Ui.savePrefBool(api, "ux.passiveSigned", passiveSigned.isSelected());
         Ui.savePref(api, "ux.neighbours", String.valueOf(neighbours.getValue()));
         Ui.savePref(api, "ux.wait", String.valueOf(signedWait.getValue()));
         Ui.savePref(api, "ux.delay", String.valueOf(delayMs.getValue()));
+        Ui.savePref(api, "ux.signedMaxHours", String.valueOf(signedMaxHours.getValue()));
     }
 
     private static int parseInt(String s, int def) {
-        try { return Integer.parseInt(s.trim()); } catch (RuntimeException e) { return def; }
+        try { return Integer.parseInt(s.trim()); } catch (RuntimeException e) { return def; } // parsing fallback: the default is intended
     }
 
-    /** Settings read once on the EDT when an audit starts, so workers never touch Swing components. */
-    record Settings(List<Identity> ids, String strip, boolean expectPrivate, String pattern, int neighbours,
-                    boolean metadata, int signedWait, boolean cleanup, String cleanupTemplate, boolean issues,
-                    boolean scopeOnly, int delay) {}
+    private static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
 
-    Settings snapshot() {
-        List<Identity> ids = new ArrayList<>(Identity.parse(identities.getText()));
-        if (testUnauth.isSelected()) ids.add(Identity.anonymous());
-        return new Settings(ids, unauthStrip.getText(), expectPrivate.isSelected(), locationPattern.getText(),
-                (Integer) neighbours.getValue(), checkMetadata.isSelected(), (Integer) signedWait.getValue(),
-                cleanup.isSelected(), cleanupTemplate.getText(), reportIssues.isSelected(), inScopeOnly.isSelected(),
-                (Integer) delayMs.getValue());
+    private String statsText() {
+        return "Uploads audited: " + audited.get() + " | Findings: " + findings.get()
+                + " | Failed requests: " + failedRequests.get() + " | Errors: " + errors.get();
+    }
+
+    private void showStats() {
+        Ui.later(() -> { if (stats != null) stats.setText(statsText()); });
+    }
+
+    /**
+     * Every setting, read from the Swing components on the event thread only. Audits run on worker threads and the
+     * passive check on a scanner thread; both receive this immutable snapshot and never touch a Swing component.
+     */
+    record Settings(String identities, String strip, boolean unauth, boolean expectPrivate, String pattern, int neighbours,
+                    boolean metadata, int signedWait, boolean cleanup, String cleanupTemplate, boolean issues,
+                    boolean scopeOnly, int delay, boolean passiveSigned, int signedMaxHours) {
+        static final Settings DEFAULTS = new Settings("", "Cookie, Authorization, X-Api-Key, X-Auth-Token, X-Access-Token",
+                true, true, "", 3, true, 0, false, "DELETE {url}", true, true, 0, true, 168);
+
+        /** The identities to fetch as: the configured ones that change something and have no broken rule, plus the no-credentials fetch. */
+        List<Identity> ids() {
+            List<Identity> ids = new ArrayList<>();
+            for (Identity i : Identity.parse(identities)) if (!i.isEmpty() && i.isValid()) ids.add(i);
+            if (unauth) ids.add(Identity.anonymous());
+            return List.copyOf(ids);
+        }
+
+        /** The File URL pattern when it is valid, otherwise "" (the audit reports that it was ignored). */
+        String usablePattern() {
+            return Validation.pattern(pattern) == null ? pattern : "";
+        }
+    }
+
+    /** Reads every setting from the Swing components. Must be called on the EDT. */
+    Settings settings() {
+        return new Settings(identities.getText(), unauthStrip.getText(), testUnauth.isSelected(), expectPrivate.isSelected(),
+                locationPattern.getText(), (Integer) neighbours.getValue(), checkMetadata.isSelected(),
+                (Integer) signedWait.getValue(), cleanup.isSelected(), cleanupTemplate.getText(), reportIssues.isSelected(),
+                inScopeOnly.isSelected(), (Integer) delayMs.getValue(), passiveSigned.isSelected(),
+                (Integer) signedMaxHours.getValue());
     }
 
     // ------------------------------------------------------------------ engine
@@ -221,6 +342,8 @@ public class UploadExposureExtension implements BurpExtension {
         final Settings s;
         final String body;
         final Multipart.FilePart part;
+        final List<Identity> ids;
+        final String pattern;
         final List<String> created = new ArrayList<>();
 
         Audit(HttpRequest owner, Settings s) {
@@ -228,11 +351,28 @@ public class UploadExposureExtension implements BurpExtension {
             this.s = s;
             this.body = latin1(owner.body());
             this.part = Multipart.findFilePart(owner.headerValue("Content-Type"), body);
+            this.ids = s.ids();
+            this.pattern = s.usablePattern();
+        }
+
+        /** Malformed settings are reported in the results and the error log before anything is sent, never dropped silently. */
+        void reportSettingProblems() {
+            List<String> problems = new ArrayList<>();
+            for (String p : Identity.problems(s.identities())) problems.add("identities: " + p);
+            String pat = Validation.pattern(s.pattern());
+            if (pat != null) problems.add("File URL pattern " + pat + "; it is ignored");
+            String strip = Validation.headerList(s.strip());
+            if (strip != null) problems.add("headers removed for the no-credentials fetch: " + strip);
+            for (String p : problems) {
+                row("Settings", "\u2014", null, null, "SETTING SKIPPED \u00b7 " + p, null, null);
+                api.logging().logToError(TAB + ": invalid setting while auditing " + owner.url() + ": " + p);
+            }
         }
 
         void run() {
             try {
                 audited.incrementAndGet();
+                reportSettingProblems();
                 if (part == null) { row("Upload", "—", null, null, "SKIPPED · not a multipart file upload", null, null); return; }
                 if (s.scopeOnly() && !owner.isInScope()) {
                     row("Upload", "—", null, null, "SKIPPED · the upload URL is not in Burp's scope", null, null);
@@ -251,14 +391,16 @@ public class UploadExposureExtension implements BurpExtension {
                 checkHeaders(l1);
                 if (signed) checkSignature(l1);
                 checkPredictable(l1, othersRead);
-                if (s.metadata()) checkMetadata();
+                if (s.metadata()) checkMetadata(signed);
                 if (signed) checkExpiry(l1);
                 if (s.cleanup()) cleanUp();
             } catch (Throwable t) {
-                log("error auditing " + owner.url() + ": " + t);
-                api.logging().logToError(stack(t));
+                errors.incrementAndGet();
+                api.logging().logToError(TAB + ": error auditing the upload " + owner.method() + " " + owner.url() + ": " + t
+                        + "\n" + stack(t));
+                row("Audit", "\u2014", null, null, "ERROR \u00b7 the audit stopped: " + t + " (see the extension's error output)", null, null);
             } finally {
-                Ui.later(() -> stats.setText("Uploads audited: " + audited.get() + " | Findings: " + findings.get()));
+                showStats();
             }
         }
 
@@ -273,7 +415,7 @@ public class UploadExposureExtension implements BurpExtension {
             if (st >= 400) return new Located(f, up, null, null, "the test upload was rejected (status " + st + ")");
             HttpResponse resp = up.response();
             List<String> cands = Locator.candidates(owner.url(), resp.headerValue("Location"), resp.headerValue("Content-Location"),
-                    resp.bodyToString(), f.filename(), f.stem(), s.pattern());
+                    resp.bodyToString(), f.filename(), f.stem(), pattern);
             int tried = 0;
             for (String c : cands) {
                 if (tried >= 12) break;
@@ -285,9 +427,11 @@ public class UploadExposureExtension implements BurpExtension {
                     return new Located(f, up, c, g, null);
                 }
             }
+            String hint = pattern.isEmpty() && !s.pattern().isBlank() ? "the File URL pattern is invalid and was ignored ("
+                    + Validation.pattern(s.pattern()) + ")" : pattern.isEmpty() ? "set a File URL pattern" : "check the File URL pattern";
             String why = cands.isEmpty()
-                    ? "the upload response does not reveal the file location; set a File URL pattern"
-                    : "none of " + tried + " candidate location(s) served the test file to the owner; set a File URL pattern";
+                    ? "the upload response does not reveal the file location; " + hint
+                    : "none of " + tried + " candidate location(s) served the test file to the owner; " + hint;
             return new Located(f, up, null, null, why);
         }
 
@@ -309,14 +453,14 @@ public class UploadExposureExtension implements BurpExtension {
                         + "signature and expiry enforcement are checked separately", null, null);
                 return false;
             }
-            if (s.ids().isEmpty()) {
+            if (ids.isEmpty()) {
                 row("Access control", "—", l.url(), null, "NOT TESTED · no other identity configured and the no-credentials fetch is off", null, null);
                 return false;
             }
             String ownerBody = latin1(l.fetch());
             List<String> who = new ArrayList<>();
             List<HttpRequestResponse> ev = new ArrayList<>();
-            for (Identity id : s.ids()) {
+            for (Identity id : ids) {
                 HttpRequestResponse rr = send(id.request(fileGet(l.url()), s.strip()));
                 Analysis.Access a = Analysis.access(ownerBody, Net.status(rr), latin1(rr), l.file().marker());
                 boolean hit = a == Analysis.Access.ACCESSIBLE;
@@ -447,29 +591,54 @@ public class UploadExposureExtension implements BurpExtension {
             }
         }
 
-        void checkMetadata() {
+        /**
+         * Metadata kept on the <b>stored</b> file matters only when the file is exposed: the EXIF marker must still be
+         * served AND someone other than the owner must be able to fetch the image (another identity or no
+         * credentials), or uploads are public by design, or the file is served through a shareable signed URL.
+         */
+        void checkMetadata(boolean signed) {
             TestFiles.TestFile f = TestFiles.jpegWithExif();
             Located l = uploadAndLocate(f);
             if (!l.found()) {
-                row("Metadata (EXIF)", "owner", null, l.upload(), "INCONCLUSIVE · JPEG test file: " + l.why(), null, msgs("JPEG upload", l.upload()));
+                row("Metadata (EXIF)", "owner", null, l.upload(), "INCONCLUSIVE \u00b7 JPEG test file: " + l.why(), null, msgs("JPEG upload", l.upload()));
                 return;
             }
             boolean kept = latin1(l.fetch()).contains(f.exifMarker());
             LinkedHashMap<String, HttpRequestResponse> m = msgs("JPEG upload", l.upload(), "Owner fetch", l.fetch());
             if (!kept) {
-                row("Metadata (EXIF)", "owner", l.url(), l.fetch(), "EXIF STRIPPED · the EXIF Artist tag was removed", null, m);
+                row("Metadata (EXIF)", "owner", l.url(), l.fetch(), "EXIF STRIPPED \u00b7 the EXIF Artist tag was removed", null, m);
                 return;
             }
-            row("Metadata (EXIF)", "owner", l.url(), l.fetch(), "EXIF RETAINED · the EXIF Artist tag " + f.exifMarker() + " is still served",
-                    ResultsTable.YELLOW, m);
+            List<String> readers = new ArrayList<>();
+            HttpRequestResponse readerRr = null;
+            if (!signed && s.expectPrivate()) {
+                String ownerBody = latin1(l.fetch());
+                for (Identity id : ids) {
+                    HttpRequestResponse rr = send(id.request(fileGet(l.url()), s.strip()));
+                    if (Analysis.access(ownerBody, Net.status(rr), latin1(rr), f.marker()) != Analysis.Access.ACCESSIBLE) continue;
+                    readers.add(id.name);
+                    m.put("Fetch as " + id.name, rr);
+                    if (readerRr == null) readerRr = rr;
+                }
+            }
+            String exposure = Analysis.metadataExposure(signed, !s.expectPrivate(), readers);
+            if (exposure == null) {
+                row("Metadata (EXIF)", "owner", l.url(), l.fetch(), "EXIF RETAINED \u00b7 not reported: "
+                        + (ids.isEmpty() ? "no other identity configured and the no-credentials fetch is off, exposure not tested"
+                        : "only the owner can fetch the stored image"), null, m);
+                return;
+            }
+            row("Metadata (EXIF)", "owner", l.url(), l.fetch(), "EXIF RETAINED \u00b7 the EXIF Artist tag " + f.exifMarker()
+                    + " is still served, and " + exposure, ResultsTable.YELLOW, m);
             issue(l.upload(), ISSUE_EXIF,
-                    "A JPEG uploaded with the EXIF Artist tag " + Issues.code(f.exifMarker()) + " is served from " + Issues.code(l.url())
-                            + " with the tag still present.",
+                    "A JPEG uploaded with the EXIF Artist tag " + Issues.code(f.exifMarker()) + " is stored at " + Issues.code(l.url())
+                            + " and served with the tag still present. The stored file is exposed: " + Text.html(exposure) + ".",
                     "Strip metadata (EXIF, XMP, IPTC) from uploaded images, for example by re-encoding them, before storing or serving them.",
-                    "Photos carry EXIF metadata such as GPS coordinates, device serial numbers, names and timestamps. Serving it "
-                            + "unchanged leaks users' personal data to everyone who can view the image.",
+                    "Photos carry EXIF metadata such as GPS coordinates, device serial numbers, names and timestamps. When the "
+                            + "stored file can be fetched by other users or anonymously, that personal data of the uploader leaks with it.",
                     AuditIssueSeverity.LOW, AuditIssueConfidence.CERTAIN,
-                    Issues.markRequest(l.upload(), f.exifMarker()), Issues.markResponse(l.fetch(), f.exifMarker()));
+                    Issues.markRequest(l.upload(), f.exifMarker()), Issues.markResponse(l.fetch(), f.exifMarker()),
+                    readerRr == null ? null : Issues.markResponse(readerRr, f.exifMarker()));
         }
 
         void checkExpiry(Located l) {
@@ -511,23 +680,30 @@ public class UploadExposureExtension implements BurpExtension {
         }
 
         void cleanUp() {
-            String tpl = s.cleanupTemplate() == null ? "" : s.cleanupTemplate().trim();
-            if (tpl.isEmpty()) tpl = "DELETE {url}";
-            String[] mt = tpl.split("\\s+", 2);
-            String method = mt.length == 2 ? mt[0] : "DELETE";
-            String target = mt.length == 2 ? mt[1] : mt[0];
+            Validation.Cleanup c = Validation.cleanup(s.cleanupTemplate());
+            if (c == null) {
+                String why = Validation.cleanupProblem(s.cleanupTemplate());
+                row("Cleanup", "owner", null, null, "CLEANUP SKIPPED \u00b7 the cleanup request " + why + "; "
+                        + created.size() + " test file(s) left in place", null, null);
+                api.logging().logToError(TAB + ": cleanup skipped for " + owner.url() + ": the cleanup request " + why);
+                return;
+            }
             for (String u : created) {
-                String t = target.replace("{url}", u).replace("{path}", Analysis.pathAndQuery(u));
+                String t = c.target().replace("{url}", u).replace("{path}", Analysis.pathAndQuery(u));
                 try {
                     t = Locator.resolve(owner.url(), t);
                 } catch (RuntimeException e) {
-                    row("Cleanup", "owner", u, null, "CLEANUP SKIPPED · bad cleanup template", null, null);
+                    row("Cleanup", "owner", u, null, "CLEANUP SKIPPED \u00b7 the cleanup URL " + t + " is not valid", null, null);
+                    api.logging().logToError(TAB + ": cleanup of " + u + " skipped, invalid cleanup URL " + t + ": " + e);
                     continue;
                 }
-                if (s.scopeOnly() && !api.scope().isInScope(t)) continue;
-                HttpRequestResponse rr = send(fileGet(t).withMethod(method));
+                if (s.scopeOnly() && !api.scope().isInScope(t)) {
+                    row("Cleanup", "owner", t, null, "CLEANUP SKIPPED \u00b7 out of Burp's scope", null, null);
+                    continue;
+                }
+                HttpRequestResponse rr = send(fileGet(t).withMethod(c.method()));
                 int st = Net.status(rr);
-                row("Cleanup", "owner", t, rr, (st >= 200 && st < 300 ? "DELETED" : "CLEANUP FAILED") + " · " + method + " → " + st, null,
+                row("Cleanup", "owner", t, rr, (st >= 200 && st < 300 ? "DELETED" : "CLEANUP FAILED") + " \u00b7 " + c.method() + " \u2192 " + st, null,
                         msgs("Cleanup request", rr));
             }
         }
@@ -536,6 +712,11 @@ public class UploadExposureExtension implements BurpExtension {
 
         HttpRequestResponse send(HttpRequest r) {
             HttpRequestResponse rr = Net.send(api, r);
+            if (!Net.ok(rr)) {
+                // Net.send already logged the cause to the error output; count it so the tab shows it.
+                failedRequests.incrementAndGet();
+                showStats();
+            }
             if (s.delay() > 0) Workers.sleep(s.delay());
             return rr;
         }
@@ -551,7 +732,12 @@ public class UploadExposureExtension implements BurpExtension {
 
         void row(String check, String who, String fileUrl, HttpRequestResponse shown, String verdict, Color color,
                  LinkedHashMap<String, HttpRequestResponse> m) {
-            table.add(new Object[]{counter.incrementAndGet(), owner.url(), fileUrl == null ? "—" : fileUrl, check, who,
+            ResultsTable t = table;
+            if (t == null) {
+                api.logging().logToError(TAB + ": the results tab is not ready; row dropped: " + check + " " + verdict);
+                return;
+            }
+            t.add(new Object[]{counter.incrementAndGet(), owner.url(), fileUrl == null ? "—" : fileUrl, check, who,
                     shown == null || !Net.ok(shown) ? "—" : Net.status(shown) + " / " + Net.length(shown), verdict}, color, m);
         }
 
@@ -560,9 +746,13 @@ public class UploadExposureExtension implements BurpExtension {
             findings.incrementAndGet();
             if (!s.issues()) return;
             try {
+                // A manual audit is not a scanner task, so its confirmed findings are added to the site map.
                 api.siteMap().add(Issues.issue(name, detail, remediation, background, base, sev, conf, evidence));
-            } catch (Exception e) {
-                // Community edition: issues are unavailable; the table still shows the result.
+            } catch (RuntimeException e) {
+                errors.incrementAndGet();
+                api.logging().logToError(TAB + ": could not add the issue \"" + name + "\" for " + owner.url()
+                        + " to the site map (Burp issues need Burp Suite Professional; the result is still in the "
+                        + TAB + " table): " + e);
             }
         }
     }
@@ -575,12 +765,75 @@ public class UploadExposureExtension implements BurpExtension {
         return m;
     }
 
-    private void log(String s) { api.logging().logToOutput(NAME + ": " + s); }
-
     private static String stack(Throwable t) {
         java.io.StringWriter w = new java.io.StringWriter();
         t.printStackTrace(new java.io.PrintWriter(w));
         return w.toString();
+    }
+
+    /** Bodies larger than this are not searched by the passive check (signed URLs live in small API responses). */
+    static final int MAX_PASSIVE_BODY = 1_000_000;
+
+    /**
+     * Passive scan check (Burp Suite Professional; sends nothing): signed download URLs found in captured responses
+     * (body or {@code Location} header) whose declared lifetime exceeds the configured limit. Only URLs that carry
+     * both a signature parameter and a declared expiry are considered. Reads the volatile settings snapshot.
+     */
+    private final class Passive implements PassiveScanCheck {
+        @Override public String checkName() { return TAB + " long-lived signed file URLs"; }
+
+        @Override
+        public AuditResult doCheck(HttpRequestResponse rr) {
+            Settings s = current;
+            if (!s.passiveSigned() || rr == null || rr.request() == null || !rr.hasResponse()) return AuditResult.auditResult();
+            try {
+                HttpResponse resp = rr.response();
+                StringBuilder text = new StringBuilder();
+                String loc = resp.headerValue("Location");
+                if (loc != null) text.append(loc).append('\n');
+                if (textual(resp.headerValue("Content-Type")) && resp.body().length() <= MAX_PASSIVE_BODY) text.append(resp.bodyToString());
+                long max = s.signedMaxHours() * 3600L;
+                List<Analysis.SignedUrl> found = Analysis.longLivedSignedUrls(text.toString(), System.currentTimeMillis() / 1000, max, 10);
+                if (found.isEmpty()) return AuditResult.auditResult();
+                List<String> items = new ArrayList<>();
+                List<String> needles = new ArrayList<>();
+                for (Analysis.SignedUrl u : found) {
+                    items.add(Issues.code(u.url()) + " \u2014 valid for about " + Text.html(Analysis.duration(u.lifetimeSeconds())));
+                    needles.add(u.url());
+                }
+                AuditIssue issue = Issues.issue(ISSUE_LONG_SIGNED,
+                        "This response hands out signed file URL(s) whose declared lifetime is longer than the configured limit of "
+                                + Text.html(Analysis.duration(max)) + ":" + Issues.ul(items)
+                                + "Whoever obtains such a URL can download the file until it expires, without logging in. "
+                                + "Use the <b>" + Text.html(MENU) + "</b> action on the upload request to verify that the signature "
+                                + "and the expiry are actually enforced.",
+                        "Issue signed URLs for the shortest practical lifetime (minutes, not days) and only to the user who is "
+                                + "allowed to read the file; generate a fresh URL on each authorized request instead of storing long-lived ones.",
+                        "A signed URL is a bearer capability. URLs leak through browser history, Referer headers, logs, shared "
+                                + "screenshots and messages; a long lifetime keeps the stored file readable for anyone who finds one.",
+                        rr, AuditIssueSeverity.LOW, AuditIssueConfidence.FIRM,
+                        Issues.markResponse(rr, needles.toArray(new String[0])));
+                return AuditResult.auditResult(List.of(issue));
+            } catch (RuntimeException e) {
+                errors.incrementAndGet();
+                showStats();
+                api.logging().logToError(TAB + ": passive check failed for " + rr.request().url() + ": " + e);
+                return AuditResult.auditResult();
+            }
+        }
+
+        @Override
+        public ConsolidationAction consolidateIssues(AuditIssue existing, AuditIssue newIssue) {
+            // The remaining lifetime changes with time, so one issue per URL is kept regardless of the detail text.
+            return java.util.Objects.equals(existing.name(), newIssue.name()) && java.util.Objects.equals(existing.baseUrl(), newIssue.baseUrl())
+                    ? ConsolidationAction.KEEP_EXISTING : Issues.consolidate(existing, newIssue);
+        }
+    }
+
+    static boolean textual(String contentType) {
+        if (contentType == null) return true;
+        String c = contentType.toLowerCase(Locale.ROOT);
+        return c.contains("json") || c.contains("text") || c.contains("html") || c.contains("xml") || c.contains("javascript");
     }
 
     private final class Menu implements ContextMenuItemsProvider {
@@ -593,7 +846,8 @@ public class UploadExposureExtension implements BurpExtension {
             if (uploads.isEmpty()) return List.of();
             JMenuItem item = new JMenuItem(MENU + " (" + uploads.size() + ")");
             item.addActionListener(e -> {
-                Settings s = snapshot();
+                // Runs on the EDT: capture every setting here, the worker threads never touch Swing components.
+                Settings s = identities == null ? current : settings();
                 for (HttpRequest r : uploads) Workers.run(api, pool, () -> new Audit(r, s).run());
             });
             return List.of(item);

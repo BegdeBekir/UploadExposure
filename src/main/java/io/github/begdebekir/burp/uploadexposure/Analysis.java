@@ -138,6 +138,20 @@ public final class Analysis {
         return disposition != null && disposition.toLowerCase(Locale.ROOT).trim().startsWith("attachment");
     }
 
+    // ---------------------------------------------------------------- metadata on the stored file
+
+    /**
+     * Why an image that still carries the uploader's EXIF metadata is exposed, or null when only the owner can fetch
+     * it (then the retained metadata is not a finding). {@code readers}: identities other than the owner that received
+     * the stored image.
+     */
+    public static String metadataExposure(boolean signedUrl, boolean publicUploads, List<String> readers) {
+        if (signedUrl) return "the stored image is served through a signed URL that is meant to be shared";
+        if (publicUploads) return "uploads are public, so every viewer receives it";
+        if (readers != null && !readers.isEmpty()) return "the stored image can be fetched by " + String.join(", ", readers);
+        return null;
+    }
+
     // ---------------------------------------------------------------- signed URLs
 
     private static final Set<String> SIG_PARAMS = Set.of("sig", "signature", "x-amz-signature", "x-goog-signature",
@@ -205,6 +219,57 @@ public final class Analysis {
             }
         }
         return OptionalLong.empty();
+    }
+
+    /**
+     * How long the signed URL stays valid, in seconds from {@code nowEpoch}: the declared lifetime for S3/GCS
+     * ({@code X-Amz-Expires} / {@code X-Goog-Expires}, independent of the clock), otherwise the declared expiry minus
+     * now. Empty when the URL declares no expiry.
+     */
+    public static OptionalLong lifetime(String url, long nowEpoch) {
+        for (String[] kv : query(url)) {
+            String k = kv[0].toLowerCase(Locale.ROOT);
+            if ((k.equals("x-amz-expires") || k.equals("x-goog-expires")) && kv[1].matches("\\d{1,10}"))
+                return OptionalLong.of(Long.parseLong(kv[1]));
+        }
+        OptionalLong exp = declaredExpiry(url);
+        return exp.isPresent() ? OptionalLong.of(exp.getAsLong() - nowEpoch) : OptionalLong.empty();
+    }
+
+    /** A signed URL found in captured traffic and how long it stays valid. */
+    public record SignedUrl(String url, long lifetimeSeconds) {}
+
+    private static final Pattern URL_IN_TEXT = Pattern.compile("(?:https?://[^\\s\"'<>()\\\\]+|(?<![\\w/])/[^\\s\"'<>()\\\\]*)\\?[^\\s\"'<>()\\\\]+");
+
+    /**
+     * Signed URLs in a response body or header whose declared lifetime exceeds {@code maxSeconds}. Only URLs that
+     * carry both a signature parameter and a declared expiry count, so ordinary links with a {@code token} or
+     * {@code hash} parameter are never reported. JSON ({@code \\/}, {@code \\u0026}) and HTML ({@code &amp;})
+     * escaping is undone first. At most {@code limit} distinct URLs are returned.
+     */
+    public static List<SignedUrl> longLivedSignedUrls(String text, long nowEpoch, long maxSeconds, int limit) {
+        List<SignedUrl> out = new ArrayList<>();
+        if (text == null || text.indexOf('?') < 0) return out;
+        String t = text.replace("\\/", "/").replace("\\u0026", "&").replace("\\u0026".toUpperCase(Locale.ROOT), "&")
+                .replace("&amp;", "&");
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        java.util.regex.Matcher m = URL_IN_TEXT.matcher(t);
+        while (m.find() && out.size() < limit) {
+            String u = m.group();
+            while (!u.isEmpty() && ",.;:]}".indexOf(u.charAt(u.length() - 1)) >= 0) u = u.substring(0, u.length() - 1);
+            if (!seen.add(u) || !isSigned(u)) continue;
+            OptionalLong life = lifetime(u, nowEpoch);
+            if (life.isPresent() && life.getAsLong() > maxSeconds) out.add(new SignedUrl(u, life.getAsLong()));
+        }
+        return out;
+    }
+
+    /** Rounded, human-readable duration ("30 days", "5 h"). */
+    public static String duration(long seconds) {
+        if (seconds >= 86_400L * 365 * 2) return Math.round(seconds / (86_400.0 * 365)) + " years";
+        if (seconds >= 86_400L * 2) return Math.round(seconds / 86_400.0) + " days";
+        if (seconds >= 3600) return Math.round(seconds / 3600.0) + " h";
+        return seconds + " s";
     }
 
     static List<String[]> query(String url) {

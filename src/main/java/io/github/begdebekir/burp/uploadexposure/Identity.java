@@ -58,6 +58,95 @@ public final class Identity {
         return out;
     }
 
+    private static final java.util.regex.Pattern HEADER_NAME = java.util.regex.Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]+");
+
+    /**
+     * Lines of the identities text that would be skipped: rewrite rules whose regex does not compile (or whose
+     * replacement refers to a missing group) and lines that are neither a {@code [name]} line, a {@code Header: value}
+     * override with a valid header name, a {@code regex => replacement} rule nor a comment. Empty when all is fine.
+     */
+    public static List<String> problems(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        String name = "other";
+        boolean block = false;
+        int items = 0;
+        for (String raw : text.split("\r?\n")) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            if (line.startsWith("[") && line.endsWith("]")) {
+                if (block && items == 0) out.add(empty(name));
+                name = line.substring(1, line.length() - 1).trim();
+                if (name.isEmpty()) name = "other";
+                block = true;
+                items = 0;
+                continue;
+            }
+            items++;
+            int arrow = line.indexOf("=>");
+            if (arrow > 0 && line.indexOf(':') < 0) {
+                String regex = line.substring(0, arrow).trim(), repl = line.substring(arrow + 2).trim();
+                try {
+                    String bad = replacementProblem(repl, java.util.regex.Pattern.compile(regex).matcher("").groupCount());
+                    if (bad != null) out.add("[" + name + "] rule \"" + regex + "\": " + bad + " (identity skipped)");
+                } catch (PatternSyntaxException e) {
+                    out.add("[" + name + "] rule \"" + regex + "\": " + e.getDescription() + " (identity skipped)");
+                }
+                continue;
+            }
+            int colon = line.indexOf(':');
+            if (colon > 0 && HEADER_NAME.matcher(line.substring(0, colon).trim()).matches()) continue;
+            out.add("[" + name + "] unrecognised line \"" + (line.length() > 60 ? line.substring(0, 60) + "..." : line)
+                    + "\" (expected Header: value or regex => replacement)");
+        }
+        if (block && items == 0) out.add(empty(name));
+        return out;
+    }
+
+    private static String empty(String name) {
+        return "[" + name + "] has no header override or rule, so it would fetch with the owner's credentials (it is skipped)";
+    }
+
+    /**
+     * True when every rewrite rule compiles and its replacement is valid. An identity with a broken rule is skipped as
+     * a whole: with the rule silently dropped it could fetch with the owner's own credentials and look like access.
+     */
+    public boolean isValid() {
+        for (String[] rule : rules) {
+            try {
+                if (replacementProblem(rule[1], java.util.regex.Pattern.compile(rule[0]).matcher("").groupCount()) != null) return false;
+            } catch (PatternSyntaxException e) {
+                return false; // reported by problems(); the identity is not used
+            }
+        }
+        return true;
+    }
+
+    /** True when the identity changes nothing (no header, no rule): it would fetch as the owner and is never used. */
+    public boolean isEmpty() {
+        return !unauth && headers.isEmpty() && rules.isEmpty();
+    }
+
+    /** Why a {@code replaceAll} replacement would throw for a regex with {@code groups} groups, or null. */
+    static String replacementProblem(String repl, int groups) {
+        for (int i = 0; i < repl.length(); i++) {
+            char c = repl.charAt(i);
+            if (c == '\\') {
+                if (i + 1 >= repl.length()) return "replacement ends with a backslash";
+                i++;
+            } else if (c == '$') {
+                if (i + 1 >= repl.length()) return "replacement ends with $";
+                char n = repl.charAt(i + 1);
+                if (Character.isDigit(n)) {
+                    if (n - '0' > groups) return "replacement refers to group $" + n + " but the regex has " + groups;
+                } else if (n != '{') {
+                    return "illegal group reference in the replacement (escape $ as \\$)";
+                }
+            }
+        }
+        return null;
+    }
+
     /** Apply this identity to the owner's request: replace the named headers and run the rewrite rules. */
     public HttpRequest apply(HttpRequest owner) {
         HttpRequest r = owner;
@@ -70,7 +159,8 @@ public final class Identity {
                     String next = raw.replaceAll(rule[0], rule[1]);
                     if (!next.equals(raw)) { raw = next; changed = true; }
                 } catch (PatternSyntaxException | IndexOutOfBoundsException ignored) {
-                    // a bad rule is skipped; the caller logs it
+                    // a bad rule is skipped: Save settings shows it next to the field (see problems) and every audit
+                    // reports it in the results table and the error log before any request is sent
                 }
             }
             if (changed) r = HttpRequest.httpRequest(r.httpService(), raw);

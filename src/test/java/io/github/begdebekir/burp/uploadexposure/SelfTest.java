@@ -19,6 +19,11 @@ public final class SelfTest {
         headers();
         signed();
         urls();
+        identityValidation();
+        settingsValidation();
+        passiveSigned();
+        metadataExposure();
+        naming();
         T.done();
     }
 
@@ -207,5 +212,104 @@ public final class SelfTest {
         T.eq("root path", "/", Analysis.pathAndQuery("https://h"));
         T.eq("query without path", "/?a=1", Analysis.pathAndQuery("https://h?a=1"));
         T.eq("strip query", "https://h/f/1", Analysis.stripQuery("https://h/f/1?x=2#y"));
+    }
+
+    static void identityValidation() {
+        T.check("valid identities: no problem", Identity.problems("# c\nCookie: s=1\n[b]\nAuthorization: Bearer x\nid=1 => id=2\n(\\d+) => $1\n").isEmpty());
+        T.check("blank text: no problem", Identity.problems("").isEmpty() && Identity.problems(null).isEmpty());
+        List<String> bad = Identity.problems("[t]\n([a-z => x\n");
+        T.check("invalid regex reported with the identity name", bad.size() == 1 && bad.get(0).startsWith("[t] rule"));
+        List<String> grp = Identity.problems("a(b) => $2\n");
+        T.check("replacement with a missing group reported", grp.size() == 1 && grp.get(0).contains("group $2"));
+        T.check("replacement ending in $ reported", Identity.problems("a => b$\n").size() == 1);
+        T.check("replacement ending in a backslash reported", Identity.problems("a => b\\\n").size() == 1);
+        T.check("escaped dollar is fine", Identity.problems("a => \\$1\n").isEmpty());
+        List<String> line = Identity.problems("Cookie session=x\n");
+        T.check("line without colon or arrow reported", line.size() == 1 && line.get(0).contains("unrecognised line"));
+        T.check("invalid header name reported", Identity.problems("Bad Header: x\n").size() == 1);
+        List<String> empty = Identity.problems("[a]\n[b]\nCookie: s=b\n[c]\n");
+        T.check("empty identity blocks reported (a and c)", empty.size() == 2 && empty.get(0).startsWith("[a]") && empty.get(1).startsWith("[c]"));
+        T.check("an empty identity is detected", Identity.parse("[a]\n").get(0).isEmpty());
+        T.check("anonymous identity is not empty", !Identity.anonymous().isEmpty());
+        T.eq("replacementProblem ok", null, Identity.replacementProblem("x$1y", 1));
+        T.check("identity with a broken rule is invalid", !Identity.parse("[t]\nCookie: s=1\n([a => x\n").get(0).isValid());
+        T.check("identity with a bad group reference is invalid", !Identity.parse("a(b) => $3\n").get(0).isValid());
+        T.check("identity with good rules is valid", Identity.parse("Cookie: s=1\nid=1 => id=2\n").get(0).isValid());
+        UploadExposureExtension.Settings broken = new UploadExposureExtension.Settings("[ok]\nCookie: s=2\n[broken]\n([a-z => x\n",
+                "Cookie", false, true, "", 3, true, 0, false, "DELETE {url}", true, true, 0, true, 168);
+        T.check("identity with a broken rule never used (would fetch as the owner)", broken.ids().size() == 1 && broken.ids().get(0).name.equals("ok"));
+    }
+
+    static void settingsValidation() {
+        T.eq("blank pattern is fine", null, Validation.pattern("  "));
+        T.eq("path pattern with {id}", null, Validation.pattern("/files/{id}"));
+        T.eq("absolute pattern with {filename}", null, Validation.pattern("https://cdn.example.com/u/{filename}"));
+        T.eq("pattern with {stem}", null, Validation.pattern("/u/{stem}.txt"));
+        T.check("pattern without placeholder rejected", Validation.pattern("/files/1") != null && Validation.pattern("/files/1").contains("needs"));
+        T.check("unknown placeholder rejected", Validation.pattern("/files/{uuid}").contains("{uuid}"));
+        T.check("relative pattern rejected", Validation.pattern("files/{id}") != null);
+        T.check("protocol-relative pattern rejected", Validation.pattern("//cdn/{id}") != null);
+        T.check("pattern with spaces rejected", Validation.pattern("/a b/{id}") != null);
+        T.check("unparseable pattern rejected", Validation.pattern("https://[bad/{id}") != null);
+        T.eq("default header list is fine", null, Validation.headerList("Cookie, Authorization, X-Api-Key"));
+        T.check("empty header list rejected", Validation.headerList(" ") != null);
+        T.check("bad header name rejected", Validation.headerList("Cookie, Auth Token").contains("\"Auth Token\""));
+        T.eq("DELETE {url} is fine", null, Validation.cleanupProblem("DELETE {url}"));
+        T.eq("bare {url} is fine", null, Validation.cleanupProblem("{url}"));
+        T.eq("POST with {path} is fine", null, Validation.cleanupProblem("POST /api/delete?f={path}"));
+        T.eq("bare {url} defaults to DELETE", "DELETE", Validation.cleanup("{url}").method());
+        T.eq("method and target parsed", "/x{path}", Validation.cleanup("POST /x{path}").target());
+        T.check("empty cleanup rejected", Validation.cleanupProblem("") != null && Validation.cleanup("") == null);
+        T.check("GET cleanup rejected", Validation.cleanupProblem("GET {url}") != null);
+        T.check("cleanup without placeholder rejected", Validation.cleanupProblem("DELETE /files/1").contains("{url}"));
+        T.check("non-method rejected", Validation.cleanupProblem("DEL@ {url}") != null);
+        T.check("unknown cleanup placeholder rejected", Validation.cleanupProblem("DELETE {url}?x={id}").contains("{id}"));
+        UploadExposureExtension.Settings d = UploadExposureExtension.Settings.DEFAULTS;
+        T.eq("defaults use the anonymous fetch", 1, d.ids().size());
+        UploadExposureExtension.Settings withEmpty = new UploadExposureExtension.Settings("[a]\n[b]\nCookie: s=b\n", d.strip(), false,
+                true, "/files/1", 3, true, 0, false, "DELETE {url}", true, true, 0, true, 168);
+        T.eq("empty identity never used (would fetch as owner)", 1, withEmpty.ids().size());
+        T.eq("the usable identity is b", "b", withEmpty.ids().get(0).name);
+        T.eq("invalid pattern not used", "", withEmpty.usablePattern());
+    }
+
+    static void passiveSigned() {
+        long now = 1_700_000_000L;
+        String json = "{\"url\":\"https:\\/\\/cdn.example\\/f\\/1?expires=" + (now + 90L * 86400) + "\\u0026sig=abc\",\"thumb\":\"/f/2?expires=" + (now + 600) + "&sig=def\"}";
+        List<Analysis.SignedUrl> found = Analysis.longLivedSignedUrls(json, now, 7 * 86400, 10);
+        T.eq("one long-lived signed URL in JSON", 1, found.size());
+        T.eq("JSON escaping undone", "https://cdn.example/f/1?expires=" + (now + 90L * 86400) + "&sig=abc", found.get(0).url());
+        T.eq("lifetime from the declared expiry", 90L * 86400, found.get(0).lifetimeSeconds());
+        T.check("short-lived URL not reported", Analysis.longLivedSignedUrls("/f/2?expires=" + (now + 600) + "&sig=def", now, 3600, 10).isEmpty());
+        T.check("signature without expiry not reported", Analysis.longLivedSignedUrls("https://h/f?sig=abc", now, 1, 10).isEmpty());
+        T.check("expiry without signature not reported", Analysis.longLivedSignedUrls("https://h/f?expires=" + (now + 1_000_000), now, 1, 10).isEmpty());
+        String s3 = "<a href=\"https://b.s3.amazonaws.com/k?X-Amz-Date=20240101T000000Z&amp;X-Amz-Expires=604800&amp;X-Amz-Signature=ff\">x</a>";
+        List<Analysis.SignedUrl> f3 = Analysis.longLivedSignedUrls(s3, now, 3600, 10);
+        T.check("S3 lifetime from X-Amz-Expires, HTML escaping undone", f3.size() == 1 && f3.get(0).lifetimeSeconds() == 604800 && f3.get(0).url().contains("&X-Amz-Signature"));
+        T.check("S3 7 days not over a 7-day limit", Analysis.longLivedSignedUrls(s3, now, 604800, 10).isEmpty());
+        String dup = "/f/1?expires=" + (now + 999999) + "&sig=a /f/1?expires=" + (now + 999999) + "&sig=a /f/2?expires=" + (now + 999999) + "&sig=b";
+        T.eq("duplicates removed", 2, Analysis.longLivedSignedUrls(dup, now, 60, 10).size());
+        T.eq("limit applied", 1, Analysis.longLivedSignedUrls(dup, now, 60, 1).size());
+        T.check("trailing punctuation trimmed", Analysis.longLivedSignedUrls("see /f/1?expires=" + (now + 999999) + "&sig=a.", now, 60, 10).get(0).url().endsWith("sig=a"));
+        T.eq("lifetime: none declared", OptionalLong.empty(), Analysis.lifetime("https://h/f?sig=a", now));
+        T.eq("duration days", "90 days", Analysis.duration(90L * 86400));
+        T.eq("duration rounds to the nearest day", "30 days", Analysis.duration(30L * 86400 - 5));
+        T.eq("duration hours", "5 h", Analysis.duration(5 * 3600 + 7));
+        T.eq("duration years", "3 years", Analysis.duration(3L * 365 * 86400));
+        T.check("JSON is textual", UploadExposureExtension.textual("application/json; charset=utf-8"));
+        T.check("image is not textual", !UploadExposureExtension.textual("image/png"));
+    }
+
+    static void metadataExposure() {
+        T.eq("owner-only image: not exposed", null, Analysis.metadataExposure(false, false, List.of()));
+        T.check("readable by another identity: exposed", Analysis.metadataExposure(false, false, List.of("other", "unauthenticated")).contains("other, unauthenticated"));
+        T.check("public uploads: exposed", Analysis.metadataExposure(false, true, List.of()) != null);
+        T.check("signed URL: exposed", Analysis.metadataExposure(true, false, null) != null);
+    }
+
+    static void naming() {
+        T.eq("descriptive extension name", "UploadExposure \u2013 Stored Upload Exposure Auditor", UploadExposureExtension.NAME);
+        T.eq("short tab name", "UploadExposure", UploadExposureExtension.TAB);
+        T.check("name suffix tells what it does", UploadExposureExtension.NAME.startsWith(UploadExposureExtension.TAB + " \u2013 "));
     }
 }
